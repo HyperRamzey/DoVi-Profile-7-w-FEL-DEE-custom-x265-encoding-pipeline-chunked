@@ -51,6 +51,12 @@ Requirements:
   - ffmpeg on PATH or pointed to via --ffmpeg.
   - Your x265 binary (e.g. StaxRip's x265-Mod-by-Patman x265.exe) pointed to
     via --x265.
+  - numpy (MaxCLL/MaxFALL measurement).
+
+  Unlike the Dolby reference templates, which restrict frame_rate to a fixed
+  <=60 fps list, any MediaInfo-reported fps is accepted here and drives the
+  vpy timing + x265 keyint/lookahead (GOP = ceil(fps)). Intended/tested for
+  the usual mezzanine rates (23.976-60).
 
 NOTES / things worth checking against your own DV ES Verifier before you
 trust a batch run on this:
@@ -102,6 +108,7 @@ FRAME-COUNT INVARIANT (critical for BL/EL alignment):
 """
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -129,6 +136,21 @@ except ImportError:
     msvcrt = None
     _HAS_MSVCRT = False
 
+try:
+    import numpy as np
+
+    _HAS_NUMPY = True
+except ImportError:
+    # Placeholder so module import (and --help) still work without numpy;
+    # main() exits with a clear install hint before any measurement runs.
+    # cast() keeps the type checker happy about np.<attr> usages that are
+    # gated behind _HAS_NUMPY at runtime.
+    from types import ModuleType
+    from typing import cast
+
+    np = cast(ModuleType, None)
+    _HAS_NUMPY = False
+
 import common.app_cmd as cmd
 import common.dv_workflow as dv
 import common.mediainfo as mediainfo
@@ -146,6 +168,19 @@ EL_RESOLUTION = "1920x1080"
 # The Dolby reference XML templates use separate parameter sets for BL vs EL;
 # the EL must not carry HDR10 static-metadata SEIs (MasterDisplay/MaxCLL) --
 # those are only valid on the BL for backward-compatible HDR10 playback.
+#
+# Reference-parity audit (xml_templates/dv_profile_7/encode_to_hevc/*/x265/):
+# MATCHES the reference XML exactly: preset slower, --no-open-gop, scenecut
+# 0/bias 0, bframes 3, keyint/min-keyint/lookahead = GOP (=1s of video),
+# cbqpoffs/crqpoffs -5/-5 (BL) vs 0/0 (EL), level 5.1, main10, no info SEI.
+# DELIBERATE DEVIATIONS from the reference XML (do not "fix" casually):
+#   - CRF 14 replaces the reference's 2-pass ABR (85000/14000 kbps).
+#   - frame-threads 3 + WPP vs reference 1/false (~15-20% fps, user constraint).
+#   - qg-size 8 vs reference 32 (much slower; finer AQ granularity).
+#   - psy-rd 1.5 vs reference 5.0.
+#   - nr-inter/intra only with --nr; reference always sets 400/100.
+#   - BL-only HDR10/MasterDisplay/MaxCLL SEIs; the reference XML sets none
+#     (DEE injects metadata via RPU/postproc instead).
 # -----------------------------------------------------------------------
 COMMON_X265_FLAGS = [
     "--crf",
@@ -291,28 +326,6 @@ _PQ_C2 = 2413 / 4096.0 * 32
 _PQ_C3 = 2392 / 4096.0 * 32
 
 
-def pq_code_to_nits(code, bits=10, limited=True):
-    """Convert a PQ-encoded integer code value to absolute luminance (cd/m^2).
-
-    The BL is written --range limited, so a 10-bit code is normalized against
-    the narrow-range black/white anchors (64..940), NOT 0..1023: this maps the
-    1000-nit PQ code (~723) to ~1000 nits and the narrow-range white (940) to
-    the 10000-nit PQ peak. Verified against anchors: 64->0, 723->1004, 940->10000.
-    Full-range would use 0..1023 instead and is offered for completeness."""
-    max_val = (1 << bits) - 1
-    if limited:
-        black = 16 * (1 << (bits - 8))
-        white = 235 * (1 << (bits - 8))
-        signal = (code - black) / float(white - black)
-    else:
-        signal = code / float(max_val)
-    signal = max(signal, 0.0)
-    powed = signal ** (1 / _PQ_M2)
-    num = max(powed - _PQ_C1, 0.0)
-    den = _PQ_C2 - _PQ_C3 * powed
-    return 10000.0 * ((num / den) ** (1 / _PQ_M1)) if den > 0 else 0.0
-
-
 class ColorLogger(Logger):
     _RED = "\033[91m"
     _YELLOW = "\033[93m"
@@ -361,7 +374,10 @@ CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "dv7_encode_config.json"
 )
 
-# Options persisted to / restored from the config JSON.
+# Options persisted to / restored from the config JSON. Deliberately CLI-only
+# (excluded): the store_false toggles debug/auto_chunk/clean_temp have no
+# positive counterparts, so a persisted False could never be flipped back
+# without hand-editing this file.
 CONFIG_KEYS = [
     "x265",
     "vs_lib",
@@ -370,10 +386,7 @@ CONFIG_KEYS = [
     "input_format",
     "use_case",
     "chunk",
-    "auto_chunk",
     "target_chunk_frames",
-    "clean_temp",
-    "debug",
     "metadata_offset",
     "vbv_maxrate",
     "vbv_bufsize",
@@ -386,13 +399,18 @@ CONFIG_KEYS = [
 
 def explicit_cli_dests(parser):
     """Dests of options the user actually typed on this command line, so a loaded
-    config never overrides an explicit argument. Handles both --opt value and
-    --opt=value forms."""
+    config never overrides an explicit argument. Handles --opt value, --opt=value,
+    and unambiguous prefix abbreviations (argparse rejects ambiguous ones, so any
+    prefix that survives parsing resolves to exactly one option)."""
     explicit = set()
     for action in parser._actions:
         for opt in action.option_strings:
             for arg in sys.argv[1:]:
-                if arg == opt or arg.startswith(opt + "="):
+                if (
+                    arg == opt
+                    or arg.startswith(opt + "=")
+                    or (arg.startswith("--") and len(arg) > 2 and opt.startswith(arg))
+                ):
                     explicit.add(action.dest)
                     break
     return explicit
@@ -437,11 +455,18 @@ def load_config_if_confirmed(cli_instance):
             applied.append(key)
     if applied:
         print(f"Applied {len(applied)} option(s) from config: {', '.join(applied)}")
+    # Remember what the config supplied so interactive prompts (prompt_profile)
+    # treat these like explicit CLI values instead of clobbering them.
+    cli_instance.config_applied = applied
 
 
 def save_config(cli_instance):
     """Persist the effective tuning options so the next run can restore them."""
     settings = {key: getattr(cli_instance, key, None) for key in CONFIG_KEYS}
+    # cli.chunk is mutated in-place by auto-chunking/test mode; persisting that
+    # derived value would silently pin every future run to explicit chunking.
+    if "chunk" not in explicit_cli_dests(cli_instance.parser):
+        settings.pop("chunk", None)
     try:
         with open(CONFIG_PATH, "w") as f:
             json.dump(settings, f, indent=2)
@@ -574,10 +599,14 @@ def prompt_resume_or_clean(temp_dir):
 def prompt_profile(cli):
     """Ask the user to choose an encoding profile at startup.
 
-    Only prompts when --profile was NOT explicitly passed on the CLI and stdin
-    is a tty (interactive). Non-interactive / batch runs and explicit --profile
-    skip the prompt and use the current cli.profile value (default or config).
+    Only prompts when --profile was NOT explicitly passed on the CLI, NOT
+    supplied by the saved config, and stdin is a tty (interactive).
+    Non-interactive / batch runs, explicit --profile, and config-loaded
+    profiles skip the prompt and keep the current cli.profile value.
     """
+    if "profile" in getattr(cli, "config_applied", []):
+        log().info(f"Using encoding profile from saved config: {cli.profile}")
+        return
     explicit = explicit_cli_dests(cli.parser)
     if "profile" in explicit:
         log().info(f"Using encoding profile from CLI: {cli.profile}")
@@ -598,6 +627,16 @@ def prompt_profile(cli):
     log().info(f"Selected encoding profile: {cli.profile}")
 
 
+def _file_hash(path):
+    """Streaming SHA-256 of a (small) sidecar file; used by resume_fingerprint
+    to detect sidecar metadata content changes that a path+size pair misses."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def resume_fingerprint(cli, info, total_frames, chunks):
     """Everything that must be identical for a previous run's encoded chunks to
     be byte-compatible with this run's plan. Recomputed from the provided input
@@ -608,6 +647,9 @@ def resume_fingerprint(cli, info, total_frames, chunks):
         "input_metadata": os.path.abspath(cli.input_metadata)
         if cli.input_metadata
         else None,
+        "input_metadata_hash": _file_hash(cli.input_metadata)
+        if cli.input_metadata
+        else None,
         "metadata_offset": cli.metadata_offset,
         "use_case": cli.use_case,
         "profile": cli.profile,
@@ -616,6 +658,17 @@ def resume_fingerprint(cli, info, total_frames, chunks):
         "chunk": cli.chunk,
         "gop_size": info["gop_size"],
         "chunks": [list(c) for c in chunks],
+        # Encoder-affecting options the old fingerprint missed: --nr changes BL
+        # pixels; input_format selects the DEE decoder; the tool paths select
+        # the actual encoder binaries. x265/ffmpeg are stored verbatim (they
+        # may resolve via PATH -- abspath would make the fingerprint depend on
+        # the CWD); vs_lib/raws_plugin are contractually full paths.
+        "nr": bool(cli.nr),
+        "input_format": cli.input_format,
+        "x265": cli.x265,
+        "ffmpeg": cli.ffmpeg,
+        "vs_lib": os.path.abspath(cli.vs_lib),
+        "raws_plugin": os.path.abspath(cli.raws_plugin),
         # Explicit (pre-derivation) SEI/rate overrides; None when derived from
         # the mezz, which re-derives identically on resume.
         "master_display": cli.master_display or None,
@@ -966,8 +1019,10 @@ def configure_bl_decoder(ffmpeg, input_path, output_path):
     # yuv stays frame-aligned with the BL for dv7_preproc's EL/RPU derivation.
     # Unlike the old global -vsync, -fps_mode is a per-output-stream option and
     # MUST sit after -i (before the output), or ffmpeg rejects it with EINVAL.
+    # -nostdin is a global option and goes FIRST, before the first -i.
     return [
         ffmpeg,
+        "-nostdin",
         "-y",
         "-f",
         "hevc",
@@ -981,7 +1036,6 @@ def configure_bl_decoder(ffmpeg, input_path, output_path):
         "-pix_fmt",
         "yuv420p10le",
         output_path,
-        "-nostdin",
     ]
 
 
@@ -1137,13 +1191,11 @@ def stage_decode_bl(cli, bl_hevc_path, tag=""):
     """ffmpeg: decode the raw x265 BL back to raw yuv420p10le, for EL reference
     (the reference workflow also decodes the un-postproc'd BL encode).
 
-    FIX (file-access bug): the ffmpeg output path is now resolved through
-    fc().get_temp_file() before being handed to the subprocess. Previously
-    the bare register_temp_file() name (often just a filename, not a full
-    path) was passed straight to ffmpeg, so ffmpeg wrote the decoded raw yuv
-    into the CURRENT WORKING DIRECTORY while every downstream reader (e.g.
-    measure_cll_from_raw via stage_measure_cll) looked for it under
-    get_temp_dir() -- a file-not-found on every run whose CWD != temp_dir."""
+    NOTE on paths: fc().register_temp_file() already returns a FULL path
+    (common/filectrl.py joins temp_dir), and get_temp_file() over a full path
+    is a no-op on Windows (os.path.join yields the absolute operand). The
+    double-wrap below is kept for symmetry with bare-name call sites; it is
+    harmless."""
     bl_decoded_out = fc().register_temp_file(f"bl_decoded{tag}.yuv")
     decoder = configure_bl_decoder(
         cli.ffmpeg, fc().get_temp_file(bl_hevc_path), fc().get_temp_file(bl_decoded_out)
@@ -1161,8 +1213,6 @@ def stage_decode_bl(cli, bl_hevc_path, tag=""):
         raise RuntimeError
     return bl_decoded_out
 
-
-import numpy as np
 
 # -----------------------------------------------------------------------
 # BT.2020 (non-constant luminance) YCbCr→R'G'B' coefficients.
@@ -1183,7 +1233,6 @@ def pq_signal_to_nits_np(signal):
     """Vectorized ST.2084 EOTF for numpy arrays.
 
     Maps a normalized PQ signal in [0, 1] to absolute luminance (cd/m²).
-    For scalar/integer code values, use pq_code_to_nits instead.
 
     Since PQ EOTF is monotonic, max(EOTF(R'), EOTF(G'), EOTF(B')) =
     EOTF(max(R', G', B')) — so we can take the per-pixel max in code
@@ -1212,8 +1261,9 @@ def measure_cll_from_raw(
 
     max_workers: number of threads to use for parallel segment processing.
     When > 1, the file is split into contiguous segments processed concurrently
-    by a ThreadPoolExecutor. Results are combined (max of maxes for MaxCLL,
-    weighted average for MaxFALL). Default 1 (sequential).
+    by a ThreadPoolExecutor. Results are combined (max of per-segment maxima
+    for BOTH MaxCLL and MaxFALL — MaxFALL is a max over frames, so segment
+    maxima merge with a plain max). Default 1 (sequential).
 
     Reads the raw YUV planes directly with numpy and computes the true
     per-pixel max(R,G,B) light level per CTA-861.3:
@@ -1361,18 +1411,25 @@ def measure_cll_from_raw(
             results = [f.result() for f in futures]
 
         # Filter out failed segments
-        results = [r for r in results if r is not None]
-        if not results:
+        ok_results = [r for r in results if r is not None]
+        if len(ok_results) < len(results):
+            log().warning(
+                f"{len(results) - len(ok_results)} CLL segment(s) failed; "
+                "measurement may be understated."
+            )
+        if not ok_results:
             log().warning(
                 "All MaxCLL measurement segments failed; leaving L6 unchanged (0,0)."
             )
             return None
 
-        # Combine: max of maxes for MaxCLL, weighted average for MaxFALL
-        global_max_nits = max(r[0] for r in results)
-        total_measured_frames = sum(r[2] for r in results)
-        max_frame_avg_nits = sum(r[1] * r[2] for r in results) / total_measured_frames
-        frame_count = total_measured_frames
+        # Combine: max of maxes for BOTH — MaxFALL is the MAX over FRAMES of
+        # per-frame average light level (CTA-861.3), so each segment's running
+        # max combines with a plain max; averaging here would dilute bright
+        # peaks toward the content mean.
+        global_max_nits = max(r[0] for r in ok_results)
+        max_frame_avg_nits = max(r[1] for r in ok_results)
+        frame_count = sum(r[2] for r in ok_results)
     else:
         # Sequential (single-threaded) measurement
         result = _measure_segment(0, total_frames)
@@ -1643,41 +1700,33 @@ def split_el_rpu(src_path, el_out_path, rpu_out_path, chunk_size=8 * 1024 * 1024
         """Return sorted list of (offset, length) for 3/4-byte start codes, preferring 4-byte.
 
         Uses C-level ``find`` for speed (100 MB in ~0.02 s vs 21 s for byte loop).
-        4-byte codes shadow their trailing 3-byte suffix.
-        """
+        A 4-byte code always shadows its trailing 3-byte suffix (the inner
+        ``00 00 01`` sits exactly one byte later); a shared start offset for
+        both forms is impossible (byte[idx+2] would need to be 01 and 00 at
+        once). So the only real choice is positional: whichever complete start
+        code begins first wins, and any 3-byte hit at idx4+1 is the shadow of
+        the 4-byte winner."""
         positions = []
         pos = 0
         buflen = len(buf)
-        # Use memoryview for fast find on bytearray
         while pos < buflen - 2:
             idx4 = buf.find(START_CODE_4, pos)
-            idx3 = buf.find(START_CODE_3, pos)
             if idx4 == -1:
-                idx4 = buflen + 1
-            if idx3 == -1:
-                idx3 = buflen + 1
-            if idx4 == buflen + 1 and idx3 == buflen + 1:
-                break
-            # Prefer 4-byte when overlapping (idx3 == idx4 + 1)
-            if idx4 < idx3:
+                idx3 = buf.find(START_CODE_3, pos)
+                if idx3 == -1:
+                    break
+                positions.append((idx3, 3))
+                pos = idx3 + 3
+                continue
+            idx3 = buf.find(START_CODE_3, pos)
+            if idx3 != -1 and idx3 < idx4:
+                # Genuine standalone 3-byte SC beginning before the next 4-byte.
+                positions.append((idx3, 3))
+                pos = idx3 + 3
+            else:
+                # idx4 wins; any idx3 found at/after it is just its shadow.
                 positions.append((idx4, 4))
                 pos = idx4 + 4
-            elif idx3 + 1 == idx4 or idx4 == idx3 + 1:
-                # Overlapping: 00 00 00 01 contains 00 00 01 at +1
-                positions.append((idx4 if idx4 < idx3 else idx3, 4) if idx4 != buflen + 1 and idx3 != buflen + 1 and abs(idx4 - idx3) == 1 else (idx3, 3))
-                # Simpler: always take 4-byte when they overlap
-                if idx4 != buflen + 1 and idx3 != buflen + 1 and abs(idx4 - idx3) == 1:
-                    pos = min(idx4, idx3) + 4
-                else:
-                    pos = idx4 + 4 if idx4 < idx3 else idx3 + 3
-            else:
-                # No overlap, take nearest
-                if idx4 < idx3:
-                    positions.append((idx4, 4))
-                    pos = idx4 + 4
-                else:
-                    positions.append((idx3, 3))
-                    pos = idx3 + 3
         positions.sort()
         return positions
 
@@ -1774,11 +1823,17 @@ def stage_vesmux_interleave(cli, bl_path, el_rpu_path):
     # EL to the decoded BL earlier; if this still disagrees, abort rather than
     # author a misaligned dual-layer stream.
     bl_frame_count = probe_frame_count(cli.ffmpeg, fc().get_temp_file(bl_path))
-    if bl_frame_count > 0 and n_rpu != bl_frame_count:
-        raise RuntimeError(
-            f"EL/RPU frame count ({n_rpu}) does not match base-layer frame count "
-            f"({bl_frame_count}); BL/EL would be misaligned -- aborting the final "
-            f"interleave."
+    if bl_frame_count > 0:
+        if n_rpu != bl_frame_count:
+            raise RuntimeError(
+                f"EL/RPU frame count ({n_rpu}) does not match base-layer frame count "
+                f"({bl_frame_count}); BL/EL would be misaligned -- aborting the final "
+                f"interleave."
+            )
+    else:
+        log().warning(
+            f"BL frame probe failed ({bl_frame_count}); skipping the "
+            "n_rpu == BL frame-count alignment check."
         )
     mux_out = fc().register_temp_file("interleaved.hevc")
     vesmux_cfg = {
@@ -1978,6 +2033,10 @@ def run_chunked(cli, info, total_frames):
     )
 
     state = resume_or_new_state(cli, info, total_frames, chunks)
+    # Overwrite any rejected/mismatched checkpoint on disk NOW: otherwise a
+    # crash before the first chunk completes would resurrect the stale state
+    # at the next start, re-prompting [R] into the same zero-progress loop.
+    save_resume_state(state)
     if state["master_display"] and not cli.master_display:
         cli.master_display = state["master_display"]
         log().info(
@@ -1995,10 +2054,17 @@ def run_chunked(cli, info, total_frames):
     for idx, (c_start, c_len) in enumerate(chunks):
         tag = f"_c{idx}"
 
-        if skip_a[idx]:
+        # skip_b alone is enough to skip Phase A: after a Phase B crash the
+        # chunk's el_encoded*/rpu* were already folded into muxed{tag}.hevc and
+        # deleted, so skip_a can never be true for a muxed chunk -- but its
+        # bl_encoded*.hevc (needed for the final BL concat) and muxed stream
+        # survived, and Phase B's reuse branch never reopens el/rpu. Assumes
+        # bl_encoded{tag}.hevc still exists whenever skip_b is True (it is only
+        # deleted at the very end, after the deliverables are written).
+        if skip_a[idx] or skip_b[idx]:
             log().info(
                 f"--- Chunk {idx + 1}/{len(chunks)}: frames [{c_start}, {c_start + c_len}) "
-                f"reused from checkpoint (already encoded) ---"
+                f"reused from checkpoint ({'encoded' if skip_a[idx] else 'muxed'}) ---"
             )
             bl_hevc_chunks.append(f"bl_encoded{tag}.hevc")
             el_hevc_chunks.append(f"el_encoded{tag}.hevc")
@@ -2290,6 +2356,11 @@ def run(cli):
     )
 
     total_frames = get_total_frames(cli, info)
+    if total_frames <= 0:
+        log().error(
+            f"Nothing to encode: {total_frames} frames remain at start={cli.start} "
+            "(--start past end of source?)."
+        )
 
     target_nits = use_case_to_target_nits(cli.use_case)
 
@@ -2347,6 +2418,21 @@ def run(cli):
         os.remove(stale_state)
 
     bl_raw, bl_md = stage_bl_raw(cli, info)
+
+    # Single-shot counterpart of the chunked raw-size asserts: clamp the frame
+    # count to what dee_dv_cm actually wrote (MediaInfo FrameCount can drift by
+    # a frame). Clamping — not aborting — is correct here: stage_el_raw_rpu
+    # then passes a duration matching the measured BL, which is its own
+    # invariant, and every downstream consumer uses this same total_frames.
+    bl_w, bl_h = (int(x) for x in BL_RESOLUTION.split("x"))
+    frame_bytes_bl = bl_w * bl_h * 3  # yuv420p10le: 2 B/sample x 1.5 samples/px
+    measured_bl_frames = os.path.getsize(fc().get_temp_file(bl_raw)) // frame_bytes_bl
+    if measured_bl_frames != total_frames:
+        log().warning(
+            f"BL raw holds {measured_bl_frames} frames, planned {total_frames}; "
+            "using the measured count to keep BL/EL aligned."
+        )
+        total_frames = measured_bl_frames
 
     # if no explicit master-display/max-cll given, derive them from the
     # SAME parsed source metadata dee_dv_cm just wrote -- avoids any
@@ -2426,9 +2512,20 @@ def init_cli():
     )
 
     # Raw yuv/vpy/hevc intermediates default to G:\dv_temp instead of the
-    # DEE install dir -- override any time with --temp-dir.
+    # DEE install dir -- override any time with --temp-dir. Machines without
+    # a G: drive fall back to %TEMP%\dv_temp instead of crashing at startup.
     default_temp_dir = r"G:\dv_temp"
-    os.makedirs(default_temp_dir, exist_ok=True)
+    try:
+        os.makedirs(default_temp_dir, exist_ok=True)
+    except OSError:
+        import tempfile
+
+        default_temp_dir = os.path.join(tempfile.gettempdir(), "dv_temp")
+        os.makedirs(default_temp_dir, exist_ok=True)
+        print(
+            f"NOTE: G:\\dv_temp unavailable on this machine; using "
+            f"{default_temp_dir} for intermediates (--temp-dir to override)."
+        )
     for action in cli_instance.parser._actions:
         if action.dest == "temp_dir":
             action.default = default_temp_dir
@@ -2589,13 +2686,15 @@ def init_cli():
         "--el-vbv-maxrate",
         type=int,
         default=160000,
-        help="EL x265 --vbv-maxrate (kb/s). Lower this (e.g. 16000) for a tighter EL closer to Dolby's advisory default.",
+        help="EL x265 --vbv-maxrate (kb/s). Default 160000 is deliberately loose; "
+        "Dolby's advisory EL is 14000 (FEL) / 500 (MEL) with vbv-bufsize 16500/550 -- "
+        "pass e.g. 14000 for a reference-tight EL.",
     )
     cli_instance.add_option(
         "--el-vbv-bufsize",
         type=int,
         default=160000,
-        help="EL x265 --vbv-bufsize (kb/s).",
+        help="EL x265 --vbv-bufsize (kb/s). See --el-vbv-maxrate for Dolby advisory values.",
     )
     cli_instance.add_option(
         "--nr",
@@ -2618,11 +2717,15 @@ def init_cli():
         "a startup prompt asks you to choose. Saved to / restored from config.",
     )
     cli_instance.parse()
-    cli_instance.check_file_read(cli_instance.vs_lib)
-    cli_instance.check_file_read(cli_instance.raws_plugin)
     cli_instance.check_file_write(cli_instance.output)
     if cli_instance.output_bl:
         cli_instance.check_file_write(cli_instance.output_bl)
+    # --input must exist before anything else runs; --input-metadata is
+    # optional but must exist when given. (vs_lib/raws_plugin are validated in
+    # main() AFTER config load, so a saved config can supply their paths.)
+    cli_instance.check_file_read(cli_instance.input)
+    if cli_instance.input_metadata:
+        cli_instance.check_file_read(cli_instance.input_metadata)
     return cli_instance
 
 
@@ -2658,6 +2761,9 @@ def clean_temp_dir(temp_dir, preserve=None):
 
 
 def main():
+    # Pre-declared so the exception handlers can reference it safely even if
+    # init_cli() itself fails/interrupts (narrowed with `is not None` there).
+    cli = None
     try:
         # ColorLogger from the start: set_logger() is a strict singleton (raises
         # on a second call), so the logger cannot be swapped after parsing.
@@ -2667,16 +2773,31 @@ def main():
         cli = init_cli()
         if cli.use_config:
             load_config_if_confirmed(cli)
+        # Validated here (not in init_cli) so a saved config can supply these
+        # paths; without this ordering the hardcoded StaxRip defaults would
+        # abort machines that rely on the config for them.
+        cli.check_file_read(cli.vs_lib)
+        cli.check_file_read(cli.raws_plugin)
+        if not _HAS_NUMPY:
+            print(
+                "ERROR: numpy is required for MaxCLL/MaxFALL measurement "
+                "(install it with: pip install numpy)."
+            )
+            sys.exit(1)
         if not cli.x265:
             print(
                 "ERROR: --x265 is required (pass it on the command line, or "
-                f"save it to the config at {CONFIG_PATH})."
+                f"save it to the config at {CONFIG_PATH} from a prior "
+                "interactive run; configs are not loaded in non-interactive "
+                "runs)."
             )
             sys.exit(1)
         if not cli.use_case:
             print(
                 "ERROR: --use-case is required (pass it on the command line, or "
-                f"save it to the config at {CONFIG_PATH})."
+                f"save it to the config at {CONFIG_PATH} from a prior "
+                "interactive run; configs are not loaded in non-interactive "
+                "runs)."
             )
             sys.exit(1)
         prompt_profile(cli)
@@ -2717,12 +2838,24 @@ def main():
         # User-requested pause (Shift+P): checkpoint already saved by check_pause,
         # run_complete not set, so ResumableFileCtrl preserves the work dir. A
         # clean, deliberate stop -- not a failure.
+        # Persist tuning chosen during this (interrupted) run too, matching
+        # the successful-run path -- otherwise an interactive profile choice
+        # is lost on every pause. (PauseRequested only originates inside
+        # run(cli), so cli is always bound here; the locals() check exists
+        # purely for the type checker.)
+        if cli is not None and cli.use_config:
+            save_config(cli)
         log().info(
             f"Paused. Progress checkpointed to {fc().get_temp_dir()}; "
             f"run the same command again and choose [R]esume to continue."
         )
         log().execution_summary()
         sys.exit(0)
+    except KeyboardInterrupt:
+        print("Interrupted by user.", file=sys.stderr)
+        if cli is not None:
+            log().execution_summary()
+        sys.exit(130)
     except RuntimeError as err:
         # log().error() raises a bare RuntimeError after printing/queueing the
         # message itself; a RuntimeError with text comes from somewhere else
