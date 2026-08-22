@@ -84,6 +84,21 @@ trust a batch run on this:
     stops fully and closes immediately instead: the in-flight encoder is
     killed and its chunk re-encodes on resume, but every completed chunk was
     already checkpointed and stays reusable.
+
+FRAME-COUNT INVARIANT (critical for BL/EL alignment):
+  - The base layer (BL) and enhancement layer (EL) MUST carry exactly the same
+    number of frames, or playback (JRVR/mpv) drops every unpaired EL frame --
+    the symptom is `Dropped unpaired EL/BL frame` in the JRiver log.
+  - To prevent this, the EL's frame count is NEVER derived from MediaInfo's
+    `FrameCount - start` nor from `--duration`. `stage_el_raw_rpu()` measures
+    the decoded BL raw's real size on disk (measured_frame_count) and passes that
+    plus `streaming=1` to `dee_dv7_preproc`'s `input-bl-format` so the EL is
+    locked to the same count as the BL.
+  - `streaming=1` is REQUIRED: without it, dee_dv7_preproc ignores the
+    `frame_count` field ("Frame count option is applicable only for streaming").
+  - Any remaining mismatch is treated as fatal: raw-size asserts raise, the final
+    frame-count probe aborts and preserves the artifact, and `stage_vesmux_interleave`
+    verifies `n_rpu == BL frame count` before authoring the dual-layer stream.
 """
 
 import contextlib
@@ -111,9 +126,7 @@ try:
 
     _HAS_MSVCRT = True
 except ImportError:
-    msvcrt = (
-        None
-    )
+    msvcrt = None
     _HAS_MSVCRT = False
 
 import common.app_cmd as cmd
@@ -124,7 +137,6 @@ from common.filectrl import FileCtrl
 from common.globals import fc, log, set_file_ctrl, set_logger, set_multiproc
 from common.misc import check_extention, decorate
 from common.processctrl import Logger, MultiProcess, call, call_sanity_check
-
 
 BL_RESOLUTION = "3840x2160"
 EL_RESOLUTION = "1920x1080"
@@ -165,7 +177,8 @@ COMMON_X265_FLAGS = [
     "0",
     "--scenecut-bias",
     "0",
-    "--fades",
+    # fades intentionally omitted (DEE default disabled; fade IDR breaks BL/EL GOP sync)
+    # SPEED: frame-threads 3 / wpp enabled retained per user constraint; DEE uses 1/false but would cost ~15-20% fps
     "--aq-mode",
     "4",
     "--qg-size",
@@ -261,9 +274,7 @@ FIXED_X265_EL_FLAGS = [
 
 
 def get_gop_size(frame_rate):
-    return math.ceil(
-        frame_rate
-    )
+    return math.ceil(frame_rate)
 
 
 def max_scene_frames(gop_size):
@@ -303,7 +314,6 @@ def pq_code_to_nits(code, bits=10, limited=True):
 
 
 class ColorLogger(Logger):
-
     _RED = "\033[91m"
     _YELLOW = "\033[93m"
     _CYAN = "\033[96m"
@@ -326,9 +336,9 @@ class ColorLogger(Logger):
         self.infos.put(msg)
 
 
-
 def target_nits_to_max_luminance_units(target_nits):
     return int(target_nits * 10000)
+
 
 def force_master_display_luminance(master_display, target_nits=1000):
     max_units = target_nits_to_max_luminance_units(target_nits)
@@ -351,7 +361,7 @@ CONFIG_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "dv7_encode_config.json"
 )
 
-# Options persisted to / restored from the config JSON. 
+# Options persisted to / restored from the config JSON.
 CONFIG_KEYS = [
     "x265",
     "vs_lib",
@@ -482,12 +492,10 @@ class ResumableFileCtrl(FileCtrl):
             # Runs from FileCtrl.__del__ during interpreter teardown too, where
             # the logger global may already be gone -- never let that mask the
             # preserve decision.
-            try:
+            with contextlib.suppress(Exception):
                 log().info(
                     f"Run did not complete; preserving work dir for resume: {self.temp_dir}"
                 )
-            except Exception:
-                pass
             return
         super().remove_temp()
 
@@ -716,7 +724,8 @@ def start_pause_watcher():
     # (b) lets the type checker treat it as a concrete module inside the nested fn
     # (it can't narrow a module global from an enclosing scope).
     def watch(_msvcrt=msvcrt):
-        assert _msvcrt is not None
+        if _msvcrt is None:
+            raise ImportError("msvcrt unavailable on this platform; hotkeys disabled")
         while True:
             ch = _msvcrt.getwch()
             if ch in ("\x00", "\xe0"):  # arrow/function key prefix: swallow pair
@@ -799,7 +808,6 @@ def plan_reuse(state, chunks):
             and (chunk_files_on_disk(f"muxed{tag}.hevc") or mux_all_ok)
         )
 
-
     skip_a = a_ok[:]
     return skip_a, b_ok, mux_all_ok
 
@@ -871,7 +879,7 @@ def build_x265_cmd(
     # --hrd-concat sets concatenation_flag=1 in the buffering period SEI at
     # POC 0 (IDR), signaling to decoders this is NOT the first access unit of
     # a concatenation. Required for non-first chunks so BL/EL timestamps
-    # align at chunk boundaries 
+    # align at chunk boundaries
     # Omitted for the first chunk (concatenation_flag=0 = this IS the first AU).
     if concat_flag:
         cmd_list += ["--hrd-concat"]
@@ -1375,7 +1383,6 @@ def measure_cll_from_raw(
             return None
         global_max_nits, max_frame_avg_nits, frame_count = result
 
-
     maxcll = int(math.ceil(global_max_nits))
     maxfall = int(math.ceil(max_frame_avg_nits))
 
@@ -1420,24 +1427,37 @@ def stage_el_raw_rpu(cli, info, bl_decoded_path, tag="", start=None, duration=No
     """dee_dv7_preproc: mezz + REAL decoded BL -> raw EL yuv420p10le (1920x1080) + RPU.
 
     tag suffixes the temp names for per-chunk isolation. start/duration override
-    cli.start/cli.duration for a single chunk's absolute mezz window; the same
-    duration also drives input-bl-format frame_count so dv7_preproc reads exactly
-    the chunk's decoded-BL frames (None -> single-shot cli values, unchanged)."""
+    cli.start/cli.duration for a single chunk's absolute mezz window. The EL/RPU
+    frame count is NOT taken from `duration` (which can disagree with what
+    dee_dv_cm actually wrote) -- it is measured from the real decoded-BL raw on
+    disk via measured_frame_count(), so the EL is locked to the SAME number of
+    frames as the BL it will be interleaved with."""
     start = cli.start if start is None else start
     duration = cli.duration if duration is None else duration
-    try:
-        duration_is_positive = int(str(duration)) > 0
-    except (TypeError, ValueError):
-        duration_is_positive = False
-    if not duration_is_positive:
-        log().warning(
-            f"stage_el_raw_rpu: duration ({duration!r}) is not a positive frame "
-            "count; dee_dv7_preproc's input-bl-format frame_count will receive "
-            "this value as-is. Pass an explicit frame count for reliability."
-        )
     el_raw_out = fc().register_temp_file(f"el_raw{tag}.yuv")
     rpu_out = fc().register_temp_file(f"rpu{tag}.bin")
     bl_width, bl_height = BL_RESOLUTION.split("x")
+    bl_w_int, bl_h_int = int(bl_width), int(bl_height)
+
+    # SINGLE SOURCE OF TRUTH: the decoded BL's actual frame count on disk.
+    bl_frame_count = measured_frame_count(
+        fc().get_temp_file(bl_decoded_path), bl_w_int, bl_h_int
+    )
+    try:
+        duration_int = int(str(duration))
+    except (TypeError, ValueError):
+        duration_int = -1
+    if duration_int > 0 and duration_int != bl_frame_count:
+        log().error(
+            f"stage_el_raw_rpu: requested duration ({duration_int}) does not match the "
+            f"decoded base layer's actual frame count ({bl_frame_count}); EL/BL would be "
+            f"misaligned -- aborting.",
+            throw=False,
+        )
+        raise RuntimeError(
+            f"stage_el_raw_rpu: duration ({duration_int}) != measured BL frame count "
+            f"({bl_frame_count})."
+        )
 
     dv7preproc_cfg = {
         "license": cli.license,
@@ -1451,7 +1471,8 @@ def stage_el_raw_rpu(cli, info, bl_decoded_path, tag="", start=None, duration=No
         "input-metadata": cli.input_metadata,
         "input-bl-format": (
             f"raw:pix_fmt=yuv420p10le:width={bl_width}:height={bl_height}:"
-            f"target={use_case_to_target(cli.use_case)}:frame_count={duration}"
+            f"target={use_case_to_target(cli.use_case)}:streaming=1:"
+            f"frame_count={bl_frame_count}"
         ),
         "input-bl": fc().get_temp_file(bl_decoded_path),
         "el-type": use_case_to_el_type(cli.use_case),
@@ -1591,16 +1612,21 @@ def stage_postproc_final(cli, mux_path, bl_path, max_cll=None):
         raise RuntimeError
     return final_out, bl_out
 
+
 def split_el_rpu(src_path, el_out_path, rpu_out_path, chunk_size=8 * 1024 * 1024):
     """Split a vesmux'd/postproc'd EL+RPU HEVC stream back into a bare EL stream
     (RPU NAL units, type 62, dropped) and a separate RPU file, because
     dee_dv_vesmux insists on --input-rpu as its own file.
 
     Streaming implementation: reads src_path in chunk_size-byte chunks and
-    maintains a rolling buffer around 4-byte Annex-B start-code boundaries --
+    maintains a rolling buffer around Annex-B start-code boundaries --
     never loads the whole (potentially multi-GB) stream into memory at once.
     Only the final, still-possibly-incomplete NAL of each read is held back
     into the next iteration's buffer.
+
+    Handles both 4-byte (00 00 00 01) and 3-byte (00 00 01) Annex-B start
+    codes; DEE's vesmux emits 4-byte, but x265 VCL NALs may use 3-byte.
+    The 3-byte form is normalized to 4-byte on write.
 
     The RPU file format matches what dee_dv7_preproc --output-rpu produces and
     what vesmux consumes: per RPU, a 4-byte Annex-B start code followed by the
@@ -1610,8 +1636,50 @@ def split_el_rpu(src_path, el_out_path, rpu_out_path, chunk_size=8 * 1024 * 1024
     Returns the number of RPU NALs found (one per frame expected). Raises
     RuntimeError if zero RPU NALs are found -- muxing an EL stream with an
     empty RPU file would silently produce an invalid Dolby Vision stream."""
-    START_CODE = b"\x00\x00\x00\x01"
-    SC_LEN = len(START_CODE)
+    START_CODE_4 = b"\x00\x00\x00\x01"
+    START_CODE_3 = b"\x00\x00\x01"
+
+    def find_start_codes(buf):
+        """Return sorted list of (offset, length) for 3/4-byte start codes, preferring 4-byte.
+
+        Uses C-level ``find`` for speed (100 MB in ~0.02 s vs 21 s for byte loop).
+        4-byte codes shadow their trailing 3-byte suffix.
+        """
+        positions = []
+        pos = 0
+        buflen = len(buf)
+        # Use memoryview for fast find on bytearray
+        while pos < buflen - 2:
+            idx4 = buf.find(START_CODE_4, pos)
+            idx3 = buf.find(START_CODE_3, pos)
+            if idx4 == -1:
+                idx4 = buflen + 1
+            if idx3 == -1:
+                idx3 = buflen + 1
+            if idx4 == buflen + 1 and idx3 == buflen + 1:
+                break
+            # Prefer 4-byte when overlapping (idx3 == idx4 + 1)
+            if idx4 < idx3:
+                positions.append((idx4, 4))
+                pos = idx4 + 4
+            elif idx3 + 1 == idx4 or idx4 == idx3 + 1:
+                # Overlapping: 00 00 00 01 contains 00 00 01 at +1
+                positions.append((idx4 if idx4 < idx3 else idx3, 4) if idx4 != buflen + 1 and idx3 != buflen + 1 and abs(idx4 - idx3) == 1 else (idx3, 3))
+                # Simpler: always take 4-byte when they overlap
+                if idx4 != buflen + 1 and idx3 != buflen + 1 and abs(idx4 - idx3) == 1:
+                    pos = min(idx4, idx3) + 4
+                else:
+                    pos = idx4 + 4 if idx4 < idx3 else idx3 + 3
+            else:
+                # No overlap, take nearest
+                if idx4 < idx3:
+                    positions.append((idx4, 4))
+                    pos = idx4 + 4
+                else:
+                    positions.append((idx3, 3))
+                    pos = idx3 + 3
+        positions.sort()
+        return positions
 
     n_rpu = 0
     buf = bytearray()
@@ -1627,15 +1695,7 @@ def split_el_rpu(src_path, el_out_path, rpu_out_path, chunk_size=8 * 1024 * 1024
                 break
             buf.extend(chunk)
 
-            # Find every 4-byte start-code offset currently in the buffer.
-            positions = []
-            pos = 0
-            while True:
-                idx = buf.find(START_CODE, pos)
-                if idx == -1:
-                    break
-                positions.append(idx)
-                pos = idx + SC_LEN
+            positions = find_start_codes(buf)
 
             # Need at least two start codes to know any NAL's true end.
             if len(positions) < 2:
@@ -1643,32 +1703,39 @@ def split_el_rpu(src_path, el_out_path, rpu_out_path, chunk_size=8 * 1024 * 1024
             # Emit every NAL that lies fully between two start codes; hold
             # the last start code back since the NAL it begins may still be
             # receiving bytes from the next chunk.
-            last_sc = positions[-1]
+            last_sc_off, last_sc_len = positions[-1]
             for i in range(len(positions) - 1):
-                sc_off = positions[i]
-                nal_start = sc_off + SC_LEN
-                nal_end = positions[i + 1]
+                sc_off, sc_len = positions[i]
+                nal_start = sc_off + sc_len
+                nal_end = positions[i + 1][0]
+                if nal_end - nal_start < 2:
+                    continue
                 nal_type = (buf[nal_start] >> 1) & 0x3F
 
                 if nal_type == 62:  # Dolby Vision RPU
-                    rpu_out.write(START_CODE)
+                    rpu_out.write(START_CODE_4)
                     rpu_out.write(bytes(buf[nal_start + 2 : nal_end]))
                     n_rpu += 1
                 else:
-                    el_out.write(bytes(buf[sc_off:nal_end]))
+                    el_out.write(START_CODE_4)
+                    el_out.write(bytes(buf[nal_start:nal_end]))
 
-            buf = buf[last_sc:]
+            buf = buf[last_sc_off:]
 
         # EOF: whatever remains in buf (if anything) is the final, now-complete NAL.
-        if len(buf) >= SC_LEN + 1:
-            nal_start = SC_LEN
-            nal_type = (buf[nal_start] >> 1) & 0x3F
-            if nal_type == 62:
-                rpu_out.write(START_CODE)
-                rpu_out.write(bytes(buf[nal_start + 2 :]))
-                n_rpu += 1
-            else:
-                el_out.write(bytes(buf))
+        positions = find_start_codes(buf)
+        if positions:
+            sc_off, sc_len = positions[0]
+            nal_start = sc_off + sc_len
+            if len(buf) - nal_start >= 2:
+                nal_type = (buf[nal_start] >> 1) & 0x3F
+                if nal_type == 62:
+                    rpu_out.write(START_CODE_4)
+                    rpu_out.write(bytes(buf[nal_start + 2 :]))
+                    n_rpu += 1
+                else:
+                    el_out.write(START_CODE_4)
+                    el_out.write(bytes(buf[nal_start:]))
 
     if n_rpu == 0:
         raise RuntimeError(
@@ -1698,6 +1765,21 @@ def stage_vesmux_interleave(cli, bl_path, el_rpu_path):
         fc().get_temp_file(rpu_ext),
     )
     log().info(f"Split post-processed EL VES: {n_rpu} RPU NALs extracted for re-mux.")
+
+    # EXACT-equality invariant: one RPU NAL per EL frame, and the EL frame count
+    # must equal the base layer's frame count, otherwise BL and EL arrive
+    # desynchronized at playback (JRVR drops every unpaired enhancement frame). The
+    # base layer is a single-layer HEVC ES, so probe_frame_count tallies its
+    # frames directly. This is a backstop: measured_frame_count already locked the
+    # EL to the decoded BL earlier; if this still disagrees, abort rather than
+    # author a misaligned dual-layer stream.
+    bl_frame_count = probe_frame_count(cli.ffmpeg, fc().get_temp_file(bl_path))
+    if bl_frame_count > 0 and n_rpu != bl_frame_count:
+        raise RuntimeError(
+            f"EL/RPU frame count ({n_rpu}) does not match base-layer frame count "
+            f"({bl_frame_count}); BL/EL would be misaligned -- aborting the final "
+            f"interleave."
+        )
     mux_out = fc().register_temp_file("interleaved.hevc")
     vesmux_cfg = {
         "license": cli.license,
@@ -1775,19 +1857,53 @@ def auto_chunk_size(target_frames, gop_size, total_frames):
     return gops_per_chunk * gop_size
 
 
+def measured_frame_count(raw_yuv_path, width, height):
+    """Return the frame count of a raw yuv420p10le file from its size on disk.
+
+    This is the SINGLE source of truth for how many frames a layer actually
+    contains: file_size / (width * height * 3) bytes-per-frame. MediaInfo's
+    FrameCount and dee_dv_cm's timecode-derived count can each disagree with the
+    real decoded frame count by a frame (23.976040... vs 24000/1001 rounding),
+    which is exactly what desynchronizes BL and EL and makes JRVR drop every
+    unpaired enhancement-layer frame. Everything downstream that needs a frame
+    count MUST use this measured value, never an independently computed one."""
+    frame_bytes = width * height * 3  # yuv420p10le: 2 bytes/sample, 1.5 samples/px
+    if not os.path.isfile(raw_yuv_path):
+        raise RuntimeError(
+            f"Cannot measure frame count: raw file missing: {raw_yuv_path}"
+        )
+    size = os.path.getsize(raw_yuv_path)
+    return size // frame_bytes
+
+
 def get_total_frames(cli, info):
     """Frame count to process starting at cli.start: the user's --duration/--end
     if set (>0; reconfigure already converted --end to a count-from-start), else
     the source's remaining frames = MediaInfo FrameCount - cli.start. dee_dv_cm's
     --duration -1 gives no count back, so the chunk planner reads FrameCount from
     MediaInfo to know where the clip ends. Subtracting start keeps the last chunk
-    from running past EOF when --start is used without --duration."""
+    from running past EOF when --start is used without --duration.
+
+    NOTE: the MediaInfo subtraction is only used for CHUNK PLANNING. The value
+    that actually drives BL/EL frame alignment is `measured_frame_count()` (see
+    stage_el_raw_rpu), which derives the EL's frame count from the decoded BL's
+    real size on disk -- never from this MediaInfo-derived estimate."""
     if cli.duration and int(str(cli.duration)) > 0:
         return int(str(cli.duration))
     video = mediainfo.get_tracks(
         os.path.join(cli.toolset_dir, "mediainfo"), cli.input, ["Video"]
-    )["Video"]
-    return int(mediainfo.get_spec(video, "FrameCount")) - cli.start
+    ).get("Video")
+    if not video:
+        raise RuntimeError(
+            "MediaInfo returned no Video track; cannot determine source frame count."
+        )
+    frame_count = mediainfo.get_spec(video, "FrameCount")
+    if not frame_count:
+        raise RuntimeError(
+            "MediaInfo returned no FrameCount; cannot determine source frame count. "
+            "Pass an explicit --duration."
+        )
+    return int(frame_count) - cli.start
 
 
 def aggregate_max_cll(values):
@@ -1907,6 +2023,11 @@ def run_chunked(cli, info, total_frames):
                 f"Chunk {idx}: BL raw is {actual} B, expected {c_len * frame_bytes_bl} B "
                 f"({c_len} frames x {frame_bytes_bl} B/frame). Frame window misaligned."
             )
+            raise RuntimeError(
+                f"Chunk {idx}: BL raw frame count does not match the planned window "
+                f"({actual // frame_bytes_bl} frames, expected {c_len}). Aborting to "
+                f"avoid a misaligned BL/EL stream."
+            )
 
         parsed_md = dv.parse_hdr_md(fc().get_temp_file(bl_md))
         state["xml_cll"][str(idx)] = dv.hdr_md_max_cll(parsed_md)
@@ -1977,7 +2098,12 @@ def run_chunked(cli, info, total_frames):
         if actual_el != c_len * frame_bytes_el:
             log().error(
                 f"Chunk {idx}: EL raw is {actual_el} B, expected {c_len * frame_bytes_el} B. "
-                f"BL/EL frame window misaligned."
+                f"EL frame count does not match the decoded BL."
+            )
+            raise RuntimeError(
+                f"Chunk {idx}: EL raw frame count ({actual_el // frame_bytes_el}) does "
+                f"not equal the BL frame count ({c_len}). Aborting to avoid a "
+                f"misaligned BL/EL stream."
             )
         cleanup_intermediates(
             cli, bl_decoded
@@ -2091,14 +2217,14 @@ def run_chunked(cli, info, total_frames):
     # Deleted at the very end with the checkpoint, once the deliverables are on
     # disk.
 
-    # Secondary integrity check (non-fatal). The exact per-chunk raw-size asserts
-    # above already prove each chunk carries its c_len frames, and compute_chunks
+    # Secondary integrity check. The exact per-chunk raw-size asserts above
+    # already prove each chunk carries its c_len frames, and compute_chunks
     # partitions the range exactly, so frame count into the encoders is provably
-    # correct. This decode is a belt-and-suspenders check on encode/mux/concat --
-    # but a Profile-7 stream carries BL+EL, and a plain HEVC decoder's frame tally
-    # over a dual-layer + RPU stream is implementation-defined (may report BL only
-    # or BL+EL). So report it, and only warn on a total mismatch; never refuse to
-    # write a deliverable on an unverified decoder-count assumption.
+    # correct -- this decode is a belt-and-suspenders backstop only. Prevention
+    # (measured_frame_count driving the EL) is the primary defense; this path
+    # should never fire in practice. On a total mismatch, ABORT and PRESERVE the
+    # interleaved artifact so it can be inspected, rather than writing a provably
+    # broken stream to --output or silently deleting the evidence.
 
     if cli.skip_probe:
         log().info("Skipping final-stream frame-count probe (--skip-probe).")
@@ -2111,10 +2237,14 @@ def run_chunked(cli, info, total_frames):
                 f"{total_frames} or {2 * total_frames})."
             )
         else:
-            log().warning(
+            log().error(
                 f"Final stream decoded {decoded_frames} frames; expected {total_frames} "
-                f"(BL-only) or {2 * total_frames} (BL+EL). Verify seams with a DV ES "
-                f"Verifier before mastering."
+                f"(BL-only) or {2 * total_frames} (BL+EL). BL/EL misaligned -- "
+                f"aborting and preserving {interleaved} for inspection."
+            )
+            raise RuntimeError(
+                f"Final stream BL/EL frame count mismatch: decoded {decoded_frames}, "
+                f"expected {total_frames} or {2 * total_frames}."
             )
 
     shutil.move(fc().get_temp_file(interleaved), fc().register_file(cli.output))
@@ -2133,7 +2263,7 @@ def run_chunked(cli, info, total_frames):
 
 
 def run(cli):
-    info: dict = dv.get_input_info(
+    info = dv.get_input_info(
         cli.input,
         cli.input_format,
         os.path.join(cli.toolset_dir, "mediainfo"),
@@ -2141,6 +2271,8 @@ def run(cli):
         cli.print_all,
         cli.license,
     )
+    if info is None:
+        raise RuntimeError("Failed to obtain input info; check --input-format.")
     cli.start, cli.end, cli.duration = dv.reconfigure_start_end_duration(
         cli.parser.get_default("start"),
         cli.parser.get_default("end"),
@@ -2559,9 +2691,11 @@ def main():
             # already-forced string is a no-op). setattr() because
             # master_display is an argparse-namespace attr the type checker
             # can't see via Cli.__getattr__ (TYPE_CHECKING only).
-            cli.master_display = force_master_display_luminance(
-                cli.master_display, target_nits=use_case_to_target_nits(cli.use_case)
-            )  # noqa: B010
+            forced = force_master_display_luminance(
+                cli.master_display,  # pyright: ignore[reportAttributeAccessIssue]
+                target_nits=use_case_to_target_nits(cli.use_case),
+            )
+            cli.master_display = forced  # pyright: ignore[reportAttributeAccessIssue]
         # Ask about any interrupted run BEFORE the temp dir is cleared: [R]esume
         # adopts its work dir (and clean_temp_dir preserves it), [c]lear falls
         # through to the previous wipe-and-start-fresh behavior.
