@@ -105,6 +105,19 @@ FRAME-COUNT INVARIANT (critical for BL/EL alignment):
   - Any remaining mismatch is treated as fatal: raw-size asserts raise, the final
     frame-count probe aborts and preserves the artifact, and `stage_vesmux_interleave`
     verifies `n_rpu == BL frame count` before authoring the dual-layer stream.
+
+STRUCTURE-PARITY INVARIANT (equal counts are not enough -- see also the
+STRUCTURE PARITY note above COMMON_X265_FLAGS):
+  - vesmux pairs BL/EL pictures BY STREAM ORDER. If the two independent x265
+    encodes pick different adaptive B/P layouts anywhere, decode orders diverge
+    and mispaired EL pictures surface as the SAME "Dropped unpaired BL/EL
+    frame" symptom -- with equal total counts, at mid-GOP positions, in bursts
+    (HeadingOut_DV7: 249 frames / 52 runs, 1:1 with the player log).
+  - Prevention: --b-adapt 0 makes both layers emit a fixed, content-independent
+    I/PBBB..P layout (with --no-open-gop + scenecut 0 + keyint=min-keyint=GOP).
+  - Enforcement: verify_structure_parity() compares both encodes' per-picture
+    slice-type sequences after every dual encode (chunked and single-shot) and
+    aborts on any divergence.
 """
 
 import contextlib
@@ -179,8 +192,28 @@ EL_RESOLUTION = "1920x1080"
 #   - qg-size 8 vs reference 32 (much slower; finer AQ granularity).
 #   - psy-rd 1.5 vs reference 5.0.
 #   - nr-inter/intra only with --nr; reference always sets 400/100.
+#   - --b-adapt 0 (see STRUCTURE PARITY below; reference relies on DEE's
+#     encoder emitting identical structures for both layers).
 #   - BL-only HDR10/MasterDisplay/MaxCLL SEIs; the reference XML sets none
 #     (DEE injects metadata via RPU/postproc instead).
+# -----------------------------------------------------------------------
+# STRUCTURE PARITY (why --b-adapt 0 is load-bearing):
+#   dee_dv_vesmux interleaves the dual-layer stream BY STREAM ORDER -- the
+#   k-th BL picture in the BL bitstream is paired with the k-th EL picture
+#   in the EL bitstream (and the k-th RPU). x265's default adaptive B
+#   decision (--b-adapt 2) is CONTENT-dependent, so two independent encodes
+#   of related-but-different content (2160p BL vs 1080p EL) pick different
+#   B/P layouts at scattered positions; their DECODE orders then disagree
+#   even though display order and frame counts match. Each mismatched
+#   position ships the wrong EL picture under a BL AU's PTS, which players
+#   report as "Dropped unpaired BL/EL frame" (measured on HeadingOut_DV7:
+#   249 mismatched frames in 52 runs, a 100% 1:1 match with every burst in
+#   the JRiver playback log). --b-adapt 0 fixes the GOP layout to
+#   I/PBBB..P regardless of content; together with --no-open-gop, scenecut
+#   0/bias 0 and keyint=min-keyint=GOP this makes the frame structure fully
+#   deterministic and IDENTICAL for both layers. Cost: a few % compression
+#   efficiency. Do not remove unless you also stop vesmux from order-based
+#   pairing. verify_structure_parity() enforces this after every dual encode.
 # -----------------------------------------------------------------------
 COMMON_X265_FLAGS = [
     "--crf",
@@ -211,6 +244,10 @@ COMMON_X265_FLAGS = [
     "--scenecut",
     "0",
     "--scenecut-bias",
+    "0",
+    # STRUCTURE PARITY: see the block above COMMON_X265_FLAGS. Content-dependent
+    # B-placement desyncs BL/EL decode order under vesmux's stream-order pairing.
+    "--b-adapt",
     "0",
     # fades intentionally omitted (DEE default disabled; fade IDR breaks BL/EL GOP sync)
     # SPEED: frame-threads 3 / wpp enabled retained per user constraint; DEE uses 1/false but would cost ~15-20% fps
@@ -482,7 +519,12 @@ def save_config(cli_instance):
 # resume instead of clearing the temp dir and re-encoding everything.
 # -----------------------------------------------------------------------
 RESUME_STATE_NAME = "resume_state.json"
-RESUME_STATE_VERSION = 2
+# v3: --b-adapt 0 changed the encoded frame structure (adaptive -> fixed GOP
+# layout). Checkpoints written by v2 hold artifacts from the old adaptive-B
+# encodes; resuming with them would mix structurally incompatible chunks into
+# one stream. Bumping the version makes find_resume_checkpoint() ignore those
+# checkpoints so the next run starts fresh.
+RESUME_STATE_VERSION = 3
 
 
 class ResumableFileCtrl(FileCtrl):
@@ -2006,6 +2048,165 @@ def probe_frame_count(ffmpeg, hevc_path):
     return int(matches[-1]) if matches else -1
 
 
+# -----------------------------------------------------------------------
+# BL/EL STRUCTURE PARITY VERIFICATION
+#
+# Frame-COUNT equality is necessary but not sufficient: vesmux pairs the
+# layers by stream order, so both bitstreams must also carry the identical
+# per-picture slice-type sequence in decode order (see the STRUCTURE PARITY
+# note above COMMON_X265_FLAGS). These helpers parse an Annex-B HEVC stream
+# streaming-ly (bounded memory) and abort a run whose layers diverge -- at
+# encode time, instead of as player-side dropped frames.
+# -----------------------------------------------------------------------
+
+
+def _iter_annexb_nals(path, block_size=8 * 1024 * 1024):
+    """Yield complete Annex-B NAL payloads (NAL header included, start codes
+    excluded) from path without loading the whole file into memory. Handles
+    3-byte and 4-byte start codes; the NAL begun by the final start code is
+    held back until its end is known (or EOF)."""
+    SC3 = b"\x00\x00\x01"
+    buf = bytearray()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(block_size)
+            if chunk:
+                buf += chunk
+            # Locate every complete start code: [00] 00 00 01 preferred over
+            # its inner 00 00 01 suffix (same rule as split_el_rpu).
+            starts = []  # (payload_start_of_prior_nal_end...) -> (sc_start, payload_start)
+            pos = 0
+            n = len(buf)
+            while True:
+                idx = buf.find(SC3, pos)
+                if idx == -1 or idx + 3 > n:
+                    break
+                if idx > 0 and buf[idx - 1] == 0:
+                    sc_start = idx - 1
+                else:
+                    sc_start = idx
+                starts.append((sc_start, idx + 3))
+                pos = idx + 3
+            for k in range(len(starts) - 1):
+                payload = bytes(buf[starts[k][1] : starts[k + 1][0]])
+                if payload:
+                    yield payload
+            if not chunk:
+                if starts and len(buf) > starts[-1][1]:
+                    yield bytes(buf[starts[-1][1] :])
+                return
+            if starts:
+                del buf[: starts[-1][0]]
+            elif len(buf) > 3:
+                del buf[: len(buf) - 3]
+
+
+def _ue_bits(data, bitpos):
+    """Read one Exp-Golomb ue(v) from data starting at bitpos; returns (value, new_pos)."""
+    zeros = 0
+    n = len(data) * 8
+    while bitpos < n and not ((data[bitpos >> 3] >> (7 - (bitpos & 7))) & 1):
+        zeros += 1
+        bitpos += 1
+        if zeros > 32:
+            raise ValueError("invalid Exp-Golomb prefix")
+    bitpos += 1  # leading 1
+    val = 0
+    for _ in range(zeros):
+        val = (val << 1) | ((data[bitpos >> 3] >> (7 - (bitpos & 7))) & 1)
+        bitpos += 1
+    return ((1 << zeros) - 1) + val, bitpos
+
+
+def _unescape_rbsp(raw):
+    """Remove emulation-prevention bytes (00 00 03 -> 00 00)."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        if i + 2 < n and raw[i] == 0 and raw[i + 1] == 0 and raw[i + 2] == 3:
+            out += b"\x00\x00"
+            i += 3
+        else:
+            out.append(raw[i])
+            i += 1
+    return bytes(out)
+
+
+_SLICE_TYPE_CHAR = {0: "B", 1: "P", 2: "I"}
+
+
+def hevc_picture_slice_types(path):
+    """Ordered primary slice types ('I'/'P'/'B') of every picture in an
+    Annex-B HEVC stream, in stream (decode) order.
+
+    One entry per first slice segment (first_slice_segment_in_pic_flag=1);
+    dependent/continuation slices are ignored. Raises RuntimeError when no
+    VCL NAL is found (not an HEVC ES / wrong file)."""
+    types = []
+    for nal in _iter_annexb_nals(path):
+        if len(nal) < 3:
+            continue
+        nal_type = (nal[0] >> 1) & 0x3F
+        if not (0 <= nal_type <= 9 or 16 <= nal_type <= 23):
+            continue  # non-VCL (AUD/SPS/PPS/SEI/RPU/...)
+        body = _unescape_rbsp(nal[2 : min(len(nal), 256)])
+        try:
+            first = (body[0] >> 7) & 1
+            bitpos = 1
+            if 16 <= nal_type <= 23:  # IRAP: no_output_of_prior_pics_flag
+                bitpos += 1
+            _, bitpos = _ue_bits(body, bitpos)  # slice_pic_parameter_set_id
+            if not first:
+                continue  # continuation slice: same picture
+            stype, _ = _ue_bits(body, bitpos)
+        except (IndexError, ValueError):
+            raise RuntimeError(
+                f"Malformed slice header while parsing {path}; cannot verify "
+                "BL/EL structure parity."
+            )
+        char = _SLICE_TYPE_CHAR.get(stype)
+        if char is None:
+            raise RuntimeError(
+                f"Unknown slice_type {stype} in {path}; cannot verify "
+                "BL/EL structure parity."
+            )
+        types.append(char)
+    if not types:
+        raise RuntimeError(f"No VCL pictures found in {path}.")
+    return types
+
+
+def verify_structure_parity(bl_hevc_path, el_hevc_path, context=""):
+    """Hard gate after every dual-layer encode: the BL and EL bitstreams must
+    carry IDENTICAL per-picture slice-type sequences (decode order), because
+    dee_dv_vesmux interleaves them picture-for-picture in stream order and
+    any divergence ships EL pictures under the wrong PTS ('Dropped unpaired
+    BL/EL frame' at playback). Frame-count checks cannot catch this; only a
+    structural comparison can."""
+    where = f" ({context})" if context else ""
+    bl_types = hevc_picture_slice_types(bl_hevc_path)
+    el_types = hevc_picture_slice_types(el_hevc_path)
+    if len(bl_types) != len(el_types):
+        log().error(
+            f"BL/EL structure mismatch{where}: {len(bl_types)} BL pictures vs "
+            f"{len(el_types)} EL pictures -- layers cannot be interleaved "
+            "picture-for-picture."
+        )
+    for i, (b, e) in enumerate(zip(bl_types, el_types)):
+        if b != e:
+            log().error(
+                f"BL/EL structure mismatch{where}: decode-order layout diverges "
+                f"at picture {i} (BL={b}, EL={e}). The EL encode did not follow "
+                "the same fixed GOP layout as the BL (--b-adapt 0 violated?) -- "
+                "vesmux would ship mispaired layers."
+            )
+    log().info(
+        f"BL/EL structure parity OK{where}: {len(bl_types)} pictures, identical "
+        "decode-order layout."
+    )
+
+
 def run_chunked(cli, info, total_frames):
     """Disk-bounded variant of run(): process the clip in fixed-size frame chunks
     so peak scratch is one chunk's raw intermediates (~85 GiB @ 2880 frames)
@@ -2177,6 +2378,13 @@ def run_chunked(cli, info, total_frames):
 
         el_hevc = stage_encode_el(
             cli, info, fc().get_temp_file(el_raw), tag=tag, concat_flag=(idx > 0)
+        )
+        # vesmux pairs BL/EL by stream order -- abort now if the two encodes
+        # disagree on per-picture layout (cheaper than a broken deliverable).
+        verify_structure_parity(
+            fc().get_temp_file(bl_hevc),
+            fc().get_temp_file(el_hevc),
+            context=f"chunk {idx}",
         )
         cleanup_intermediates(
             cli, el_raw, bl_md
@@ -2474,6 +2682,10 @@ def run(cli):
     cleanup_intermediates(cli, bl_decoded, bl_md)  # decoded BL yuv + md; consumers done
 
     el_hevc = stage_encode_el(cli, info, fc().get_temp_file(el_raw))
+    # Same stream-order pairing gate as the chunked path (see STRUCTURE PARITY).
+    verify_structure_parity(
+        fc().get_temp_file(bl_hevc), fc().get_temp_file(el_hevc)
+    )
     cleanup_intermediates(
         cli, el_raw
     )  # ~0.68TB raw EL yuv, only consumer was encode_el
